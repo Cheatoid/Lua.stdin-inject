@@ -39,9 +39,7 @@ This directory contains GitHub Actions workflows for the Lua.BinaryModule projec
 
 - macOS legs are commented out of all matrices: macOS runner jobs hang the
   workflows for too long. Re-enable by uncommenting the `macos-*` entries.
-- `build-module.ps1` does not build the native library automatically:
-  `BuildNativeLibrary` defaults to `false`, so `build-native.ps1` must run
-  first for the module to link `mynativelib`.
+- This project does not use a separate native C library. All interop is handled via NativeInvoke bindings against the Lua host and system libc/ucrt.
 
 ## Troubleshooting
 

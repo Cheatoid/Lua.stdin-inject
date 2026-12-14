@@ -1,4 +1,4 @@
-name: Build and Test
+name: Build AOT Modules
 
 on:
   push:
@@ -8,116 +8,76 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
-    runs-on: windows-latest
-    steps:
-    - name: Checkout repository
-      uses: actions/checkout@v7
-
-    - name: Setup .NET SDK
-      uses: actions/setup-dotnet@v6
-      with:
-        dotnet-version: '11.0.x'
-
-    - name: Cache NuGet packages
-      uses: actions/cache@v6
-      with:
-        path: ~/.nuget/packages
-        key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
-        restore-keys: |
-          ${{ runner.os }}-nuget-
-
-    - name: Restore dependencies
-      run: dotnet restore
-
-    - name: Build native library
-      shell: pwsh
-      run: ./build-native.ps1
-
-    - name: Build AOT version
-      shell: pwsh
-      run: ./build-module.ps1 -Type aot
-
-    - name: Build Managed version
-      shell: pwsh
-      run: ./build-module.ps1 -Type managed
-
-    - name: Upload build artifacts
-      uses: actions/upload-artifact@v7
-      with:
-        name: binary-modules
-        path: |
-          bin-aot/
-          bin-managed/
-        retention-days: 30
-
-  build-cross-platform:
-    runs-on: ubuntu-latest
-    steps:
-    - name: Checkout repository
-      uses: actions/checkout@v7
-
-    - name: Setup .NET SDK
-      uses: actions/setup-dotnet@v6
-      with:
-        dotnet-version: '11.0.x'
-
-    - name: Cache NuGet packages
-      uses: actions/cache@v6
-      with:
-        path: ~/.nuget/packages
-        key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
-        restore-keys: |
-          ${{ runner.os }}-nuget-
-
-    - name: Restore dependencies
-      run: dotnet restore
-
-    - name: Build Managed version (cross-platform)
-      shell: pwsh
-      run: ./build-module.ps1 -Type managed
-
-    - name: Upload managed artifacts
-      uses: actions/upload-artifact@v7
-      with:
-        name: binary-modules-managed
-        path: bin-managed/
-        retention-days: 30
-
-  build-native:
+  build-aot:
+    name: AOT (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        # macos-latest disabled: macOS legs hang the workflow for too long
-        # os: [ubuntu-latest, windows-latest, macos-latest]
-        os: [ubuntu-latest, windows-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v7
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
-    - name: Setup .NET SDK
-      uses: actions/setup-dotnet@v6
-      with:
-        dotnet-version: '11.0.x'
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
 
-    - name: Cache NuGet packages
-      uses: actions/cache@v6
-      with:
-        path: ~/.nuget/packages
-        key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
-        restore-keys: |
-          ${{ runner.os }}-nuget-
+      # NativeAOT on Linux needs clang plus zlib/libicu dev packages.
+      - name: Install Linux AOT dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev libicu-dev
 
-    - name: Restore dependencies
-      run: dotnet restore
+      # NativeAOT on macOS needs the Xcode command-line toolchain (clang/ld).
+      - name: Install macOS AOT dependencies
+        if: runner.os == 'macOS'
+        run: xcode-select --install || true
 
-    - name: Build native library
-      shell: pwsh
-      run: ./build-native.ps1 -p ${{ matrix.os == 'ubuntu-latest' && 'linux-x64' || matrix.os == 'windows-latest' && 'windows-x64' || matrix.os == 'macos-latest' && 'osx-x64' }}
+      # Windows MSVC is supplied by the windows-latest image; build-module.ps1
+      # auto-locates it via vswhere and initializes vcvars64 itself, so no
+      # Developer Command Prompt setup step is required here.
 
-    - name: Upload native artifacts
-      uses: actions/upload-artifact@v7
-      with:
-        name: native-library-${{ matrix.os }}
-        path: artifacts/
-        retention-days: 30
+      - name: Cache NuGet packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/nuget.config') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Restore dependencies
+        run: dotnet restore
+
+      - name: Build AOT module (pwsh)
+        shell: pwsh
+        run: ./build-module.ps1 -Type aot
+
+      - name: Verify AOT output
+        shell: pwsh
+        run: |
+          Write-Host "Checking bin-aot/ for the stdininject module..."
+          if (-not (Test-Path 'bin-aot')) {
+            Write-Host '::error::bin-aot/ was not produced.'
+            exit 1
+          }
+          $files = Get-ChildItem 'bin-aot' -File
+          $files | ForEach-Object { Write-Host "  $($_.Name)" }
+          $module = switch ('${{ runner.os }}') {
+            'Windows' { 'stdininject.dll' }
+            'Linux'   { 'stdininject.so' }
+            'macOS'   { 'stdininject.dylib' }
+          }
+          if (-not (Test-Path "bin-aot/$module")) {
+            Write-Host "::error::Expected AOT artifact 'bin-aot/$module' is missing."
+            exit 1
+          }
+          Write-Host "OK: found bin-aot/$module"
+
+      - name: Upload AOT artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: stdininject-aot-${{ runner.os }}
+          path: bin-aot/
+          if-no-files-found: error
+          retention-days: 30

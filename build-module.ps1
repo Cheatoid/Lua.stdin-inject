@@ -45,9 +45,9 @@ function Clean-BuildArtifacts
   {
     Remove-Item -Recurse -Force "bin"
   }
-  if (Test-Path "Lua.BinaryModule\bin")
+  if (Test-Path "Lua.stdin-inject\bin")
   {
-    Remove-Item -Recurse -Force "Lua.BinaryModule\bin"
+    Remove-Item -Recurse -Force "Lua.stdin-inject\bin"
   }
 
   # Clean output directories created by build script
@@ -61,9 +61,9 @@ function Clean-BuildArtifacts
   }
 
   # Clean obj directories
-  if (Test-Path "Lua.BinaryModule\obj")
+  if (Test-Path "Lua.stdin-inject\obj")
   {
-    Remove-Item -Recurse -Force "Lua.BinaryModule\obj"
+    Remove-Item -Recurse -Force "Lua.stdin-inject\obj"
   }
 
   Write-Host "Clean completed" -ForegroundColor Green
@@ -168,12 +168,12 @@ function Build-AotModule
       {
         $cmdLine += " $($vc.Arg)"
       }
-      $cmdLine += " >nul 2>&1 && dotnet publish Lua.BinaryModule/Lua.BinaryModule.csproj -c Release /p:PublishAot=true /p:IlcUseEnvironmentalTools=true -v detailed -o bin-aot"
+      $cmdLine += " >nul 2>&1 && dotnet publish Lua.stdin-inject/Lua.stdin-inject.csproj -c Release /p:PublishAot=true /p:IlcUseEnvironmentalTools=true -v detailed -o bin-aot"
       & cmd /c $cmdLine
     }
     else
     {
-      & dotnet publish Lua.BinaryModule/Lua.BinaryModule.csproj -c Release /p:PublishAot=true -v detailed -o bin-aot
+      & dotnet publish Lua.stdin-inject/Lua.stdin-inject.csproj -c Release /p:PublishAot=true -v detailed -o bin-aot
     }
     if ($LASTEXITCODE -ne 0)
     {
@@ -216,7 +216,7 @@ function Build-ManagedModule
     }
 
     # Build managed binary module
-    & dotnet build Lua.BinaryModule/Lua.BinaryModule.csproj -c Release --no-restore --no-incremental -v detailed -o bin-managed
+    & dotnet build Lua.stdin-inject/Lua.stdin-inject.csproj -c Release --no-restore --no-incremental -v detailed -o bin-managed
     if ($LASTEXITCODE -ne 0)
     {
       throw "Managed build failed"
@@ -241,7 +241,7 @@ if ($Help)
 $Type = $Type.ToLowerInvariant()
 
 # Check if we're in the right directory
-if (-not (Test-Path "Lua.BinaryModule\Lua.BinaryModule.csproj"))
+if (-not (Test-Path "Lua.stdin-inject\Lua.stdin-inject.csproj"))
 {
   Write-Host "Error: Lua.BinaryModule.csproj not found!" -ForegroundColor Red
   Write-Host "Please run this script from the project root directory." -ForegroundColor Red

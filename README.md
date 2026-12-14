@@ -1,399 +1,337 @@
-# .NET Lua Binary Module
+# stdininject
 
-A project template for developing cross-platform C# Lua binary modules, built with .NET 11 and
-CMake, featuring .NET NativeAOT (ahead-of-time compilation) and direct native interop with a static/shared
-native C library from C#.
+> A pure-unsafe, blittable-only Lua C module that redirects the host process's
+> standard input to a pipe and lets Lua scripts feed bytes into it.
 
-The produced module is a standard Lua C module: `require("mymodule")` resolves to `luaopen_mymodule`
-in `mymodule.dll` (Windows), `mymodule.so` (Linux), or `mymodule.dylib` (macOS).
+Built with **.NET 11**, **NativeAOT**, [**DNNE**](https://github.com/aaronrobinsonmsft/dnne) and
+[**NativeInvoke**](https://github.com/Cheatoid/NativeInvoke). Zero marshaling:
+every interop signature is pointer-or-int only, and every callback is an
+`UnmanagedCallersOnly` function pointer. No `Marshal.*`, no delegate allocations,
+no GC lifetime concerns on the hot path.
 
-## Build System
+The produced artifact is a standard Lua C module: `require("stdininject")` resolves
+to `luaopen_stdininject` inside `stdininject.dll` (Windows), `stdininject.so`
+(Linux), or `stdininject.dylib` (macOS).
 
-This project uses a modern cross-platform build system:
+---
 
-- **Native Library**: Built with CMake
-- **Managed Code**: Built with .NET SDK (`dotnet`)
-- **Build Scripts**: PowerShell (`pwsh`)
+## What It Does
 
-### MSBuild Properties
+`stdininject` gives a Lua script programmatic control over the process's own
+standard input stream by swapping fd 0 onto one end of an anonymous pipe:
 
-The project supports several configurable MSBuild properties that can be set in the project file (.csproj) or on the
-command line:
+| Function                     | Purpose                                                                                                               |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `stdininject.redirect()`     | Create a pipe, save the original stdin fd, `dup2` the read end onto fd 0. Returns `(true, saved_fd)` or `(nil, err)`. |
+| `stdininject.write(data)`    | Write a Lua string directly into the pipe's write end - zero copies, straight through to the kernel.                  |
+| `stdininject.close()`        | Close the write end, signalling EOF to any reader currently blocked on stdin.                                         |
+| `stdininject.restore(saved)` | Restore the original stdin by `dup2`-ing the saved fd back onto fd 0 and closing the saved copy.                      |
 
-| Property                  | Default    | Description                                                                                                                                                                                                              |
-| ------------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `AssemblyName`            | `mymodule` | Module name: the Lua file name and `luaopen_<name>` entry point must match it                                                                                                                                            |
-| `DisableOptimization`     | `false`    | Whether to disable code optimizations                                                                                                                                                                                    |
-| `DisablePdb`              | `false`    | Whether to disable PDB generation                                                                                                                                                                                        |
-| `BuildNativeLibrary`      | `false`    | Whether to build the native C library (set to `true` to build)                                                                                                                                                           |
-| `CompileMyNativeLibAsDll` | `true`     | Compile the native library as a shared DLL (`true`) or static library (`false`). On Windows the static archive is named `mynativelib_static.lib` so it does not collide with the shared import library `mynativelib.lib` |
-| `PublishAot`              | `false`    | Enable NativeAOT publishing (normally passed via `/p:PublishAot=true` or the build scripts)                                                                                                                              |
+Typical use cases: automated test harnesses that drive interactive programs,
+sandboxed Lua hosts that need deterministic stdin, game/tool scripting where
+input must be replayed or synthesized, or replacing TTY-driven prompts with
+captured data.
 
-#### Usage Examples
+> [!WARNING]
+> This module mutates **process-wide** file descriptors (fd 0). Restoring stdin
+> after every redirect is strongly recommended; otherwise anything else in the
+> process reading from stdin - including the Lua REPL itself - will see the
+> injected stream.
 
-```xml
+---
 
-<PropertyGroup>
-  <!-- Build the 'mynativelib' library -->
-  <BuildNativeLibrary>true</BuildNativeLibrary>
-  <!-- Compile it as static library instead of DLL (requires BuildNativeLibrary and PublishAot) -->
-  <CompileMyNativeLibAsDll>false</CompileMyNativeLibAsDll>
-</PropertyGroup>
-```
+## Design Notes
 
-## Conditional Compilation Constants
+### Pure-unsafe, blittable-only interop
 
-The project defines several constants that can be used for conditional compilation in C# code:
-
-| Constant     | When Defined                   | Usage                                                 |
-| ------------ | ------------------------------ | ----------------------------------------------------- |
-| `NATIVE_AOT` | When building with `-Type aot` | `#if NATIVE_AOT` to distinguish AOT vs managed builds |
-| `X64`        | When building for x64 platform | `#if X64` for platform-specific code                  |
-| `X86`        | When building for x86 platform | `#if X86` for platform-specific code                  |
-| `WINDOWS`    | When building Windows version  | `#if WINDOWS` for OS-specific code                    |
-| `LINUX`      | When building Linux version    | `#if LINUX` for OS-specific code                      |
-| `MACOS`      | When building macOS version    | `#if MACOS` for OS-specific code                      |
-
-The build also defines RID-derived constants: `ARCH_X64`/`ARCH_X86`/`ARCH_ARM64`/`ARCH_ARM` with matching
-`TARGET_*` names, `PLATFORM_WINDOWS`/`PLATFORM_LINUX`/`PLATFORM_OSX`, and `_WIN64`/`_WIN32`.
-
-#### Example Usage
+All boundaries are declared as interfaces consumed by NativeInvoke's
+source-generated function-pointer bindings:
 
 ```csharp
-public static int LuaOpen(void* L)
+public interface ILuaAPI
 {
-#if NATIVE_AOT
-    // NativeAOT-specific code
-#else
-    // Managed-specific code
-#endif
+  void lua_createtable(void* L, int narr, int nrec);
+  byte* luaL_checklstring(void* L, int idx, nuint* len);
+  // ...
+}
 
-#if WINDOWS
-    // Windows-specific code
-#elif LINUX
-    // Linux-specific code
-#elif MACOS
-    // macOS-specific code
-#endif
-
-    return 0;
+internal static partial class NativeImports
+{
+  [NativeImport(LuaLib, CallingConvention = CallingConvention.Cdecl)]
+  internal static partial ILuaAPI Lua { get; }
 }
 ```
 
-## Build Script Features
+Because every parameter is a raw pointer or integer, `DisableRuntimeMarshalling`
+is enabled in the csproj and no `Marshal.*` helper ever runs. Strings handed to
+the OS come straight out of Lua's internal buffer via `luaL_checklstring`, so
+`stdininject.write` performs **zero copies** between the Lua VM and the kernel.
 
-### build-module.ps1 - C# Lua Module Builder
+### Platform-specific syscalls
 
-Builds the C# Lua module with support for AOT and managed compilation.
+| Platform | Library    | Pipe / dup / close / write APIs                                |
+| -------- | ---------- | -------------------------------------------------------------- |
+| Windows  | `ucrtbase` | `_pipe`, `_dup`, `_dup2`, `_close`, `_write` (with `O_BINARY`) |
+| Linux    | `libc`     | `pipe`, `dup`, `dup2`, `close`, `write`                        |
+| macOS    | `libc`     | Same POSIX API as Linux                                        |
 
-#### Parameters
+On Windows the module deliberately uses the **UCRT** layer rather than
+Win32 `CreatePipe` + `_open_osfhandle`, because Lua's `io.read` lives in the CRT
+`FILE*` world and needs consistent fd semantics.
 
-| Parameter | Short Form | Description                           | Values                             |
-| --------- | ---------- | ------------------------------------- | ---------------------------------- |
-| `-Type`   | `-t`       | Build type (case-insensitive)         | `aot`, `managed`, `both` (default) |
-| `-Clean`  | `-c`       | Clean build artifacts before building | Switch parameter                   |
-| `-Help`   |            | Show help information                 | Switch parameter                   |
+### C# 15 updated memory-safety rules
 
-#### Key Features
+The project enables `<Features>strict;updated-memory-safety-rules</Features>`.
+The sources follow these constraints strictly:
 
-- **Case-insensitive build types**: Use `AOT`, `aot`, `Managed`, `managed`, etc.
-- **Short form parameters**: Use `-t` for `-Type` and `-c` for `-Clean`
-- **Smart clean behavior**: `-Clean` alone only cleans, `-Clean` with `-Type` cleans then builds
-- **Selective building**: Build only AOT or only managed versions as needed
-- **Automatic cleanup**: Cleans all build artifacts including `bin/`, `bin-aot/`, `bin-managed/`, and `obj/`
-  directories
-- **Automatic MSVC toolset detection (Windows)**: The AOT build locates Visual Studio via `vswhere`,
-  picks a working vcvars toolset (including preview-only installs), and publishes inside the vcvars
-  environment, so no manual Developer Command Prompt is needed
-- **Cross-platform**: Works on Windows, Linux, and macOS through PowerShell 7. On Linux the AOT build
-  uses the system `clang` toolchain and requires `zlib1g-dev` and `libicu` (e.g. `sudo apt install
-  clang zlib1g-dev libicu-dev`)
+- No class-level `unsafe` modifier (which would trigger CS9377).
+- Methods whose signature contains a pointer parameter are themselves marked
+  `unsafe` (avoids CS9363).
+- Every pointer dereference, `stackalloc`, `fixed`, address-of (`&`), and call
+  into another `unsafe` method lives inside an explicit `unsafe { }` block
+  (avoids CS9360 / CS9362).
 
-#### Usage Examples
+Hot paths avoid `fixed` pinning entirely by taking pointers from `u8` literals
+via `MemoryMarshal.GetReference` + `Unsafe.AsPointer`; the error-message path
+falls back to UTF-8 encoding since it is cold.
 
-```powershell
-# Build both AOT and managed modules
-./build-module.ps1
-
-# Build specific module type (case-insensitive)
-./build-module.ps1 -t aot
-./build-module.ps1 -t managed
-./build-module.ps1 -t AOT        # Case-insensitive
-./build-module.ps1 -Type Managed # Case-insensitive
-
-# Clean only (no build)
-./build-module.ps1 -c
-./build-module.ps1 -Clean
-
-# Clean then build specific type
-./build-module.ps1 -t aot -c
-./build-module.ps1 -t managed -c
-```
-
-### build-native.ps1 - Native Library Builder
-
-Builds the native C library using CMake with cross-platform support.
-
-> [!IMPORTANT]
-> Required before building the Lua module: `Main.cs` calls into `mynativelib` via
-> `DllImport`/`NativeImport`, and `BuildNativeLibrary` defaults to `false`, so `build-module.ps1` does
-> not build it for you.
-
-On Windows, `artifacts/runtimes/<rid>/native/` ends up containing:
-
-| File                     | Produced by  | Linked when                                                      |
-| ------------------------ | ------------ | ---------------------------------------------------------------- |
-| `mynativelib.dll`        | shared build | `CompileMyNativeLibAsDll=true` (runtime dependency)              |
-| `mynativelib.lib`        | shared build | `CompileMyNativeLibAsDll=true` (import library for the DLL)      |
-| `mynativelib_static.lib` | static build | `CompileMyNativeLibAsDll=false` (static archive, self-contained) |
-
-The `_static` suffix exists because MSVC names both the static archive and the DLL import library
-`mynativelib.lib`; without it the two builds would overwrite each other in the same directory. The
-csproj selects the correct file automatically based on `CompileMyNativeLibAsDll`.
-
-#### Parameters
-
-| Parameter     | Short Form        | Description                                      | Values                        |
-| ------------- | ----------------- | ------------------------------------------------ | ----------------------------- |
-| `-Platforms`  | `-p`, `-Platform` | Build specific platforms only (case-insensitive) | See supported platforms below |
-| `-Clean`      |                   | Clean up all build files and artifacts           | Switch parameter              |
-| `-StaticOnly` |                   | Build only static libraries                      | Switch parameter              |
-| `-SharedOnly` |                   | Build only shared libraries                      | Switch parameter              |
-| `-Help`       |                   | Show help information                            | Switch parameter              |
-
-#### Supported Platforms
-
-| Platform      | Short Form | Description          |
-| ------------- | ---------- | -------------------- |
-| `windows-x64` | `win-x64`  | Windows 64-bit       |
-| `windows-x86` | `win-x86`  | Windows 32-bit       |
-| `linux-x64`   |            | Linux 64-bit         |
-| `osx-x64`     |            | macOS 64-bit (Intel) |
-
-#### Key Features
-
-- **Cross-platform support**: Works on Windows, Linux, and macOS
-- **Auto-detection**: Automatically detects current platform and available architectures
-- **Multiple platform builds**: Can build for multiple platforms in one command
-- **Library type control**: Build static only, shared only, or both
-- **Compiler detection**: Automatically detects and prefers GCC over Clang on Linux/macOS
-- **Hidden build directories**: Uses `.build-*` directories to keep project clean
-- **Case-insensitive platforms**: Use `WINDOWS-X64`, `linux-x64`, etc.
-
-#### Platform Detection
-
-The script automatically detects platforms:
-
-- **Windows x64**: Builds both `windows-x64` and `windows-x86`
-- **Windows x86**: Builds only `windows-x86`
-- **Linux**: Builds for current architecture (x64)
-- **macOS**: Builds for current architecture (x64)
-
-#### Usage Examples
-
-```powershell
-# Build detected platforms (by default builds static + shared)
-./build-native.ps1
-
-# Build specific platforms (case-insensitive)
-./build-native.ps1 -Platforms windows-x64,linux-x64,osx-x64
-./build-native.ps1 -Platform WINDOWS-X64,LINUX-X64,OSX-X64
-./build-native.ps1 -p windows-x64,linux-x64,osx-x64
-./build-native.ps1 -p WIN-X64,win-x86  # Short platform names, mixed case
-
-# Build only static or shared libraries
-./build-native.ps1 -StaticOnly
-./build-native.ps1 -SharedOnly
-
-# Build specific platforms with library type control (case-insensitive)
-./build-native.ps1 -p LINUX-X64 -StaticOnly
-./build-native.ps1 -p windows-x64,win-x86 -SharedOnly
-
-# Clean up all build files and artifacts
-./build-native.ps1 -Clean
-```
+---
 
 ## Quick Start
 
 ### Prerequisites
 
-**Windows:**
+- **.NET 11 SDK** - pinned by [`global.json`](./global.json) to `11.0.101`
+  (`rollForward: latestFeature`). Preview language features and the C# 15
+  `updated-memory-safety-rules` feature require this SDK.
+- **PowerShell 7+ (`pwsh`)** for the build script.
+- A **Lua interpreter or host** exporting the standard C API (PUC-Rio Lua 5.x,
+  LuaJIT, OpenResty, etc.). The module dynamically binds against:
+  - `lua.dll` on Windows
+  - `liblua.so` on Linux
+  - `liblua.dylib` on macOS
 
-- Visual Studio 2022/2026 with Windows 10/11 SDK and build tools (C++ workload)
-- .NET 11 SDK
-- PowerShell 7+ (pwsh)
-- A Lua interpreter or host application (PUC-Rio Lua, LuaJIT, etc.)
-
-**Linux / macOS:**
-
-- GCC (preferred) or Clang
-- .NET 11 SDK
-- PowerShell 7+ (pwsh)
-- A Lua interpreter or host application (PUC-Rio Lua, LuaJIT, etc.)
+  Adjust the `LuaLib` constant in [`StdinInject.cs`](./Lua.stdin-inject/StdinInject.cs)
+  if your host ships under a different soname (e.g. `lua5.4.dll`).
+- **Windows**: Visual Studio 2022/2026 with the *Desktop development with C++*
+  workload. `build-module.ps1` auto-detects the MSVC toolset via `vswhere` and
+  initializes `vcvars64.bat` itself, so a manual Developer Command Prompt is
+  not required - including VS Insiders installs with preview-only toolsets.
+- **Linux**: `clang`, `zlib1g-dev`, `libicu-dev`
+  (`sudo apt install clang zlib1g-dev libicu-dev`).
+- **macOS**: Xcode Command Line Tools (`xcode-select --install`).
 
 > [!IMPORTANT]
-> The C# project requires preview language features (`LangVersion=preview` with the C# 15
-> `updated-memory-safety-rules` feature, provided by the .NET 11 SDK) and NativeInvoke 1.6.1+.
+> NuGet packages ([DNNE](https://www.nuget.org/packages/DNNE),
+> [NativeInvoke](https://www.nuget.org/packages/NativeInvoke)) resolve from
+> both `nuget.org` and the `dotnet-experimental` Azure feed configured in
+> [`nuget.config`](./nuget.config). NativeInvoke **1.6.1+** is required for
+> multi-value `Features` detection.
 
 ### Building
 
-```powershell
-# Build native library first (required: Main.cs P/Invokes into mynativelib)
-./build-native.ps1
+From the repository root:
 
-# Then build C# Lua module (both AOT and managed)
-# On Windows the AOT build auto-detects the MSVC toolset via vswhere and
-# initializes vcvars64 itself, so it also works on VS Insiders installs
+```powershell
+# Build both AOT and managed variants
 ./build-module.ps1
 
-# For more options and examples, see the Build Script Features section above
+# AOT only (recommended - fully self-contained)
+./build-module.ps1 -t aot
+
+# Managed only (smaller compile loop, requires CoreCLR at runtime)
+./build-module.ps1 -t managed
+
+# Clean all artifacts (bin/, bin-aot/, bin-managed/, obj/)
+./build-module.ps1 -c
+
+# Clean then rebuild
+./build-module.ps1 -t aot -c
 ```
+
+Outputs land in:
+
+| Variant           | Directory      | Contents                                                           |
+| ----------------- | -------------- | ------------------------------------------------------------------ |
+| NativeAOT         | `bin-aot/`     | Self-contained `stdininject.dll` / `.so` / `.dylib`                |
+| Managed (CoreCLR) | `bin-managed/` | Shim `stdininject.dll` + `stdininject.managed.dll` + runtimeconfig |
+
+> [!NOTE]
+> Only the **NativeAOT** variant is truly drop-in. The managed variant is a
+> small CoreCLR shim that additionally needs `stdininject.managed.runtimeconfig.json`
+> and `stdininject.managed.deps.json` next to it. Copying just the shim without
+> those files makes the Lua host crash on `require`.
 
 ### Using the Module
 
-Copy the built module into your Lua environment's module search path and require it:
+Drop the built binary somewhere on Lua's `package.cpath` and load it:
 
 ```lua
--- Windows: mymodule.dll, Linux: mymodule.so, macOS: mymodule.dylib
+-- Windows: stdininject.dll, Linux: stdininject.so, macOS: stdininject.dylib
 package.cpath = package.cpath .. ";./?.dll;./?.so;./?.dylib"
-require("mymodule")
+
+local ok, err = pcall(require, "stdininject")
+if not ok then error(err) end
+-- `stdininject` is also installed as a global by luaopen_stdininject.
 ```
+
+### Example: Feeding a Program's stdin
+
+```lua
+local ok, saved_fd = stdininject.redirect()
+assert(ok, saved_fd)  -- second return is the error message on failure
+
+-- Push some lines into stdin, exactly as if typed by the user.
+stdininject.write("hello\nworld\n")
+
+-- Signal EOF so readers waiting on stdin finish cleanly.
+stdininject.close()
+
+-- Hand stdin back to whoever owned it before us.
+local restored, err = stdininject.restore(saved_fd)
+assert(restored, err)
+```
+
+Inside a Lua host, subsequent `io.read("*a")` / `io.lines()` calls will observe
+the injected bytes followed by EOF.
+
+---
 
 ## Project Structure
 
 ```
-├── Lua.BinaryModule/
-│   ├── Lua.BinaryModule.csproj  # C# MSBuild project
-│   ├── Main.cs                  # Module entry point (luaopen_mymodule)
-│   └── GlobalUsings.cs          # Global using statements
-├── mynativelib/                 # C native library
-│   └── mynativelib.c            # Example native C source code
-├── .build-*/                    # Intermediate build directory for native library
-├── CMakeLists.txt               # CMake configuration for native C library
-├── build-native.ps1             # Cross-platform native library build script
-├── build-module.ps1             # Unified AOT and managed module build script
-├── bin-aot/                     # AOT module output directory
-├── bin-managed/                 # Managed module output directory
-└── artifacts/                   # Native reference directory
-    └── runtimes/
-        ├── win-x64/native/
-        ├── win-x86/native/
-        ├── linux-x64/native/
-        └── osx-x64/native/
+.
+├── Lua.stdin-inject/
+│   ├── Lua.stdin-inject.csproj   # MSBuild project (AssemblyName=stdininject)
+│   ├── Main.cs                   # luaopen_stdininject entry point
+│   ├── StdinInject.cs            # Module logic + Lua/libc/ucrt interop
+│   └── GlobalUsings.cs           # Shared using directives
+├── .github/workflows/            # CI: build.yml, pr-check.yml, release.yml, scheduled-build.yml
+├── bin-aot/                      # NativeAOT output (checked in for convenience)
+├── build-module.ps1              # Unified AOT + managed build script
+├── global.json                   # Pins .NET SDK to 11.0.101
+├── nuget.config                  # dotnet-experimental + nuget.org feeds
+├── LICENSE                       # MIT © 2026 Cheatoid
+├── Lua.stdin-inject.slnx         # Solution (x64 / x86 platforms)
+└── README.md                     # you are here
 ```
 
-## Native Library Build
+There is **no separate native C library** in this project. Unlike the upstream
+binary-module template, `stdininject` talks only to the Lua host and to the
+platform C runtime, both resolved at load time through NativeInvoke bindings.
 
-The CMake build system automatically:
+---
 
-- Detects the platform and architecture
-- Auto-selects compiler (GCC preferred, then Clang on Linux/macOS)
-- Configures appropriate compiler settings
-- Outputs libraries to the correct `artifacts/runtimes/` directory
-- Supports both static and shared library builds
-- On Windows x64: Builds both x86 and x64 versions
-- Creates hidden build directories in project root (`.build-*`) to keep `mynativelib/` clean
-- CMakeLists.txt is located in project root for easier access
+## Build System Details
 
-### Supported Platforms
+### MSBuild Properties
 
-- **Windows**: x64, x86* (MSVC, Visual Studio 2022/2026)
-- **Linux / macOS**: x64 (GCC preferred, then Clang)
+Configurable in [`Lua.stdin-inject.csproj`](./Lua.stdin-inject/Lua.stdin-inject.csproj)
+or via `/p:` on the command line:
 
-Note: NativeAOT compilation is not supported for 32-bit Windows (x86) - this is a .NET limitation
-(use the 'managed' version instead).
+| Property              | Default       | Description                                                     |
+| --------------------- | ------------- | --------------------------------------------------------------- |
+| `AssemblyName`        | `stdininject` | Module name; must match `luaopen_<name>` in `Main.cs`.          |
+| `PublishAot`          | `false`       | Enable NativeAOT publishing (set by `build-module.ps1 -t aot`). |
+| `DisableOptimization` | `false`       | Skip code optimization overrides.                               |
+| `DisablePdb`          | `false`       | Skip PDB emission.                                              |
 
-## Managed Code Build
+### Conditional Compilation Constants
 
-The simplified MSBuild project:
+Defined automatically based on target framework / RID:
 
-- Uses modern .NET SDK style project
-- Supports cross-platform building
-- Automatically links with pre-built native library
-- Generates the module file with the module name (`mymodule.dll`/`.so`/`.dylib`)
+| Constant                                               | When                |
+| ------------------------------------------------------ | ------------------- |
+| `NATIVE_AOT`                                           | `-t aot` publish    |
+| `WINDOWS` / `LINUX` / `MACOS`                          | Per-target OS       |
+| `PLATFORM_WINDOWS` / `PLATFORM_LINUX` / `PLATFORM_OSX` | Mirror of the above |
+| `X64` / `X86` / `ARCH_X64` / `TARGET_X64` ...          | Per-architecture    |
+| `_WIN64` / `_WIN32`                                    | Windows bitness     |
+| `DISABLE_RUNTIME_MARSHALLING`                          | Always (see csproj) |
 
-### Output Files
+These gate the platform-specific syscall surface in `StdinInject.cs`.
 
-| Platform       | AOT Build        | Managed Build                                               |
-| -------------- | ---------------- | ----------------------------------------------------------- |
-| Windows 64-bit | `mymodule.dll`   | `mymodule.dll` + `mymodule.managed.dll` + runtimeconfig     |
-| Windows 32-bit | `mymodule.dll`   | `mymodule.dll` + `mymodule.managed.dll` + runtimeconfig     |
-| Linux 64-bit   | `mymodule.so`    | `mymodule.so` + `mymodule.managed.so` + runtimeconfig       |
-| macOS 64-bit   | `mymodule.dylib` | `mymodule.dylib` + `mymodule.managed.dylib` + runtimeconfig |
+### Output Naming
 
-> [!NOTE]
-> The managed build produces two files: the native shim Lua loads (`mymodule.dll`/`.so`/`.dylib`,
-> which hosts the CLR and exports `luaopen_mymodule`) and the managed assembly
-> (`mymodule.managed.*`, suffixed so it does not collide with the shim). The managed variant
-> additionally needs `mymodule.managed.runtimeconfig.json` and `mymodule.managed.deps.json`
-> next to it; only the NativeAOT build is fully self-contained.
+Lua loads `<module>.<ext>` where `<ext>` is `.dll` / `.so` / `.dylib`. The
+csproj handles two quirks:
 
-## Development
+- **Managed builds** emit both a CoreCLR shim and the managed assembly; the
+  latter is suffixed (`stdininject.managed.dll`) so the two do not collide.
+- **NativeAOT on Linux/macOS** emits `lib<stdininject>.so/.dylib`; a post-publish
+  MSBuild target strips the `lib` prefix so the filename matches what
+  `require("stdininject")` expects.
 
-### Adding Native Functions & Calling Static/Shared C Code From C# Code
+---
 
-1. Edit `mynativelib/mynativelib.c`
-2. Rebuild native library with `build-native.ps1`
-3. Rebuild Lua module with `build-module.ps1`
+## Continuous Integration
 
-> [!NOTE]
-> With the default `CompileMyNativeLibAsDll=true`, the module links against the import library and
-> `mynativelib.dll`/`libmynativelib.so`/`libmynativelib.dylib` must sit next to the module file at
-> runtime. Set `CompileMyNativeLibAsDll=false` (and rebuild both the native static lib and the module)
-> to link the code statically instead, which keeps the binary self-contained.
+Workflows live in [`.github/workflows/`](./.github/workflows):
 
-### Adding NuGet Dependencies & Registering Lua Functions
+| Workflow              | Trigger                            | Coverage                                               |
+| --------------------- | ---------------------------------- | ------------------------------------------------------ |
+| `build.yml`           | push to main/master, PRs, dispatch | **Windows / Linux / macOS AOT** modules via `pwsh`     |
+| `pr-check.yml`        | pull requests                      | Matrix validation for AOT builds on Ubuntu and Windows |
+| `release.yml`         | git tag `v*`, dispatch             | Cross-OS AOT builds packaged into per-release archives |
+| `scheduled-build.yml` | daily @ 02:00 UTC *(disabled)*     | Health check; re-enable from the Actions tab           |
 
-1. (TODO: write a guide)
-2. Rebuild Lua module with `build-module.ps1`
+All workflows use `shell: pwsh` to invoke `./build-module.ps1 -Type aot`.⁠
+Linux requires `clang` and `libicu-dev`; macOS requires Xcode CLT; Windows
+auto-detects MSVC via `vswhere` inside the script.
+
+---
 
 ## Troubleshooting
 
-### Module Loading Issues
+### `require("stdininject")` crashes the host
 
-- Ensure you build the module using the same target architecture as your Lua interpreter/host (x64 vs
-  x86/Win32)
-- Ensure the module file lands in a directory on Lua's `package.cpath` and keeps the exact module name
-  (`require("mymodule")` needs `mymodule.dll`/`.so`/`.dylib`)
-- Ensure you don't rename the module file or the `luaopen_mymodule` entry point
-- Ensure you don't modify/break the csproj/msbuild code by accident
+- You copied the **managed** shim without its support files. Use the
+  NativeAOT output in `bin-aot/` for a self-contained drop-in, or ship the
+  whole `bin-managed/` directory alongside the .NET runtime.
+- Bitness mismatch: build with the same platform (`x64` vs `x86`) as your Lua
+  interpreter.
+- Wrong soname: adjust `LuaLib` in `StdinInject.cs` if your host ships e.g.
+  `lua5.4.dll` instead of `lua.dll`.
 
-> [!WARNING]
-> If the Lua host crashes when running `require("mymodule")` and a debugger reports that the process
-> exited without a CoreCLR started event, you copied the managed (non-AOT) build without its support
-> files. Only the NativeAOT binary is self-contained: use the output produced by
-> `dotnet publish /p:PublishAot=true` (the `bin-aot/` output). The managed build is a small CoreCLR
-> shim that needs the .NET runtime and `mynodule.managed.runtimeconfig.json` next to it.
+### AOT build fails on Windows
 
-### Native Build Issues
+- Ensure the *Desktop development with C++* workload is installed.
+- `build-module.ps1 -t aot` already handles preview-only MSVC toolsets by
+  locating Visual Studio via `vswhere`, initializing `vcvars64.bat` inside the
+  publish step, passing `/p:IlcUseEnvironmentalTools=true`, and shutting down
+  stale MSBuild nodes first. If you invoke `dotnet publish` manually, replicate
+  those steps or expect `"vswhere.exe failed to locate Visual Studio"` errors.
 
-- **Windows**: Ensure Visual Studio 2022/2026 with Windows 10/11 SDK and C++ build tools are installed
-- **Linux**: Install `build-essential` or equivalent (GCC preferred)
-- **macOS**: Install Xcode Command Line Tools: `xcode-select --install` (GCC preferred via Homebrew)
-- **Build directories**: Build artifacts are stored in hidden `.build-*` directories in the project root, not in
-  `mynativelib/`
-- **Platform-specific issues**: Use `./build-native.ps1 -Help` to see supported platforms and options
-- **Compiler detection**: Script automatically prefers GCC over Clang on Linux/macOS; install GCC if build fails
-- **Multiple platforms**: When building for multiple platforms, ensure all required toolchains are installed
+### NativeAOT does not support 32-bit Windows
 
-> [!TIP]
-> **Visual Studio Insiders / preview-only MSVC**: On a machine where only preview MSVC toolsets are
-> installed, a plain `dotnet publish /p:PublishAot=true` fails with "vswhere.exe failed to locate
-> Visual Studio" (ILCompiler) or the DNNE `findvcvarsall.bat` step fails, because `vswhere` cannot find
-> the `Microsoft.VisualStudio.Component.VC.Tools.x86.x64` component. `build-module.ps1 -t aot` handles
-> this automatically: it locates Visual Studio via `vswhere`, initializes `vcvars64.bat` inside the
-> publish (pinning `-vcvars_ver` to the newest toolset when the stable default named by
-> `v145.default.txt` has no matching props file, which is the preview-only case where the default
-> toolset's lib directory can miss `LIBCMT.lib`), passes `/p:IlcUseEnvironmentalTools=true` to bypass
-> vswhere entirely, and runs `dotnet build-server shutdown` first because stale MSBuild nodes keep the
-> environment they were started with.
+.NET limitation. Use the managed variant (`-t managed`) for `win-x86`.
 
-### Managed Build Issues
+### Injected bytes never reach the reader
 
-- Ensure .NET 11 SDK is installed
-- Run `dotnet restore --force` before building
-- Optionally, check that the native library exists in `artifacts/runtimes/`
-- Use `./build-module.ps1 -Help` to see all available options
-- If build produces both `bin-aot` and `bin-managed` when you only want one, ensure you're specifying the correct
-  `-Type` parameter
-- Use `./build-module.ps1 -c` to clean all build artifacts including output directories
+- Did you forget `stdininject.write("...\n")`? Most consumers wait for a newline.
+- Is something still holding the write end open? Call `stdininject.close()` to
+  signal EOF.
+- Are you restoring stdin afterwards? Otherwise the redirection persists for
+  the rest of the process's lifetime.
+
+---
+
+## Extending the Module
+
+To add more Lua-visible functions:
+
+1. Declare the additional C-API bindings you need on `ILuaAPI`.
+2. Implement a new `[UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]`
+   handler following the existing `Redirect` / `Write` pattern.
+3. Register it in `StdinInject.Register` via `SetFn(L, "yourfn"u8, &YourFn)`.
+4. Bump the field count passed to `lua.lua_createtable`.
+5. Rebuild with `./build-module.ps1 -t aot`.
+
+Keep every signature blittable (pointers and integers only) so
+`DisableRuntimeMarshalling` remains valid and the zero-copy guarantee holds.
+
+---
+
+## License
+
+[MIT License](./LICENSE)
