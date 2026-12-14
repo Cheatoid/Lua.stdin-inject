@@ -1,0 +1,135 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-13 is the Intel (x64) runner image.
+        # Disabled: macOS legs hang the workflow for too long.
+        # os: [windows-latest, ubuntu-latest, macos-13]
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Install Linux AOT dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev libicu-dev
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Restore dependencies
+        run: dotnet restore
+
+      - name: Build native library
+        shell: pwsh
+        run: ./build-native.ps1
+
+      - name: Build AOT module
+        shell: pwsh
+        run: ./build-module.ps1 -t aot
+
+      - name: Build managed module
+        shell: pwsh
+        run: ./build-module.ps1 -t managed
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: binary-module-${{ runner.os }}
+          path: |
+            bin-aot/
+            bin-managed/
+            artifacts/runtimes/
+          if-no-files-found: error
+          retention-days: 90
+
+  release:
+    name: Create Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: binary-module-*
+          merge-multiple: false
+          path: release-assets
+
+      - name: Package release archives
+        shell: pwsh
+        run: |
+          $repoSlug = "${{ github.repository }}" -replace '/', '-'
+          Get-ChildItem release-assets -Directory | ForEach-Object {
+            $os = $_.Name -replace '^binary-module-', ''
+            $zip = "$repoSlug-${{ github.ref_name }}-$os.zip"
+            Compress-Archive -Path "$($_.FullName)/*" -DestinationPath $zip
+            Write-Host "Created $zip"
+          }
+
+      - name: Create Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $repoSlug = "${{ github.repository }}" -replace '/', '-'
+          $repoName = $repoSlug -replace '-', ' '
+          "## $repoName Release ${{ github.ref_name }}" | Out-File -FilePath release-notes.md -Encoding utf8
+          @'
+
+          ### Features
+          - Cross-platform C# Lua binary modules
+          - NativeAOT and Managed build variants
+          - Native C library integration
+
+          ### Build Variants
+          - **AOT**: Native compiled, no runtime dependency
+          - **Managed**: Cross-platform, requires .NET runtime
+          - **Native Libraries**: Optional C library components
+
+          ### Installation
+          1. Download the archive for your platform
+          2. Extract the module file (`mymodule.dll`/`.so`/`.dylib`)
+          3. Place it on Lua's `package.cpath` and `require("mymodule")`
+
+          ### Requirements
+          - Lua 5.x / LuaJIT (or a host embedding Lua)
+          - .NET 11 SDK (for managed version)
+          - Windows: Visual Studio 2022/2026 with C++ tools
+          - Linux/macOS: GCC or Clang
+
+          ---
+          '@ | Out-File -FilePath release-notes.md -Append -Encoding utf8
+
+          $assets = Get-ChildItem "$repoSlug-${{ github.ref_name }}-*.zip" | ForEach-Object { $_.Name }
+          gh release create "${{ github.ref_name }}" `
+            $assets `
+            --title "${{ github.ref_name }}" `
+            --notes-file release-notes.md `
+            --generate-notes
